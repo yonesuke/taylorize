@@ -231,23 +231,67 @@ class Taylor(Generic[T]):
         delta = _merge_derivation(self._derivation, other._derivation)
         c0 = self.coeff(0) * other.coeff(0)  # type: ignore[operator]
         if delta is None:
+            zero = c0 * 0  # type: ignore[operator]
+            try:
+                bool(c0 == 0)
+                can_check_zero = True
+            except (TypeError, ValueError):
+                can_check_zero = False
+
+            ac = self.c
+            bc = other.c
+
             def mul_rule(k: int) -> T:
-                j_min = 0 if other._rule is not None else max(0, k - len(other.c) + 1)
-                j_max = k if self._rule is not None else min(k, len(self.c) - 1)
-                terms: list[T] = []
+                la = len(ac)
+                lb = len(bc)
+                j_min = 0 if other._rule is not None else max(0, k - lb + 1)
+                j_max = k if self._rule is not None else min(k, la - 1)
+                if j_min > j_max:
+                    return zero
+
+                acc: Optional[T] = None
+                if j_max < la and k - j_min < lb:
+                    # Fast path: all required coefficients are already materialized.
+                    if can_check_zero:
+                        for j in range(j_min, j_max + 1):
+                            aj = ac[j]
+                            if aj == 0:
+                                continue
+                            bj = bc[k - j]
+                            if bj == 0:
+                                continue
+                            p = aj * bj  # type: ignore[operator]
+                            acc = p if acc is None else acc + p  # type: ignore[operator]
+                    else:
+                        for j in range(j_min, j_max + 1):
+                            p = ac[j] * bc[k - j]  # type: ignore[operator]
+                            acc = p if acc is None else acc + p  # type: ignore[operator]
+                    return zero if acc is None else acc
+
+                # Lazy path: preserve zero short-circuiting before forcing unmaterialized terms.
                 for j in range(j_min, j_max + 1):
-                    if j < len(self.c) and _is_zero(self.c[j]):
-                        continue
-                    if k - j < len(other.c) and _is_zero(other.c[k - j]):
-                        continue
-                    aj = self.coeff(j)
-                    if _is_zero(aj):
-                        continue
-                    bj = other.coeff(k - j)
-                    if _is_zero(bj):
-                        continue
-                    terms.append(aj * bj)  # type: ignore[operator]
-                return _sum(terms, zero=c0 * 0)  # type: ignore[operator]
+                    idx_b = k - j
+                    has_a = j < len(ac)
+                    if has_a:
+                        aj = ac[j]
+                        if can_check_zero and aj == 0:
+                            continue
+                    has_b = idx_b < len(bc)
+                    if has_b:
+                        bj = bc[idx_b]
+                        if can_check_zero and bj == 0:
+                            continue
+                    if not has_a:
+                        aj = self.coeff(j)
+                        if can_check_zero and aj == 0:
+                            continue
+                    if not has_b:
+                        bj = other.coeff(idx_b)
+                        if can_check_zero and bj == 0:
+                            continue
+                    p = aj * bj  # type: ignore[operator]
+                    acc = p if acc is None else acc + p  # type: ignore[operator]
+                return zero if acc is None else acc
 
             return Taylor(
                 [c0],
