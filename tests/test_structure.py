@@ -94,3 +94,21 @@ def test_numpy_dispatch():
     assert isinstance(y, Taylor) and abs(y.coeff(3) - 1 / 6) < 1e-15
     z = np.arctan(variable(0.0))
     assert isinstance(z, Taylor) and abs(z.coeff(3) - (-1 / 3)) < 1e-15
+
+
+def test_issue1_eval_initial_custom_scalar_method_and_namespace():
+    from types import SimpleNamespace
+    from taylorize.backends import eval_initial
+
+    class CustomScalar:
+        def sin(self):
+            return 42.0
+
+    assert eval_initial("sin", CustomScalar()) == 42.0
+    with pytest.raises(AttributeError):
+        eval_initial("nonexistent_fn", CustomScalar())
+
+    class CustomWithNamespace:
+        __taylorize_namespace__ = SimpleNamespace(sin=lambda x: 99.0)
+
+    assert eval_initial("sin", CustomWithNamespace()) == 99.0

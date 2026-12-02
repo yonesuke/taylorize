@@ -30,6 +30,9 @@ __all__ = ["namespace_for", "eval_initial", "special_initial", "backend_constant
 
 def namespace_for(x0):
     """Return the math namespace that natively understands scalar ``x0``."""
+    tns = getattr(x0, "__taylorize_namespace__", None)
+    if tns is not None:
+        return tns() if callable(tns) else tns
     if hasattr(x0, "__array_namespace__"):
         try:
             return x0.__array_namespace__()
@@ -102,6 +105,10 @@ def eval_initial(name: str, x0, *extra):
             f"or supply the initial value explicitly"
         )
     ns = namespace_for(x0)
+    if ns in (math, cmath) and type(x0) not in (int, float, complex):
+        method = getattr(x0, name, None)
+        if callable(method):
+            return method(*extra)
     fn = getattr(ns, name, None)
     if fn is not None:
         return fn(x0, *extra)
