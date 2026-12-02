@@ -319,3 +319,103 @@ def test_level0_mul_zero_short_circuit_causal_recurrence():
         2 * x**3 - x,
     ]
 
+    # Issue #3: nonlinear bind_euler_ode with W(0) = 0
+    # (theta + 1) W = W^2 + t, W(0) = 0 => W = (1/2) t + (1/12) t^2 + (1/48) t^3 + ...
+    W = Taylor.pending(Fraction(0))
+    t = variable(Fraction(0))
+    W.bind_euler_ode(lambda k: k + 1, W * W + t)
+    assert [W.coeff(k) for k in range(4)] == [
+        Fraction(0),
+        Fraction(1, 2),
+        Fraction(1, 12),
+        Fraction(1, 48),
+    ]
+
+
+def test_issue2_lazy_diff_with_transcendental_bind_ode():
+    import math
+    import taylorize as tz
+
+    # Single ODE: X' = sin(X), X(0) = 0.1
+    x0 = 0.1
+    X = Taylor.pending(x0)
+    X.bind_ode(tz.sin(X))
+    s0, c0 = math.sin(x0), math.cos(x0)
+    assert abs(X.coeff(1) - s0) < 1e-15
+    assert abs(X.coeff(2) - (s0 * c0 / 2)) < 1e-15
+    # X''' = (cos(X)^2 - sin(X)^2) * sin(X) => c3 = X'''(0) / 6
+    assert abs(X.coeff(3) - ((c0 * c0 - s0 * s0) * s0 / 6)) < 1e-15
+
+    # Nested transcendental: Y' = exp(sin(Y)), Y(0) = 0.1
+    Y = Taylor.pending(x0)
+    Y.bind_ode(tz.exp(tz.sin(Y)))
+    e0 = math.exp(s0)
+    assert abs(Y.coeff(1) - e0) < 1e-15
+    assert abs(Y.coeff(2) - (e0 * c0 * e0 / 2)) < 1e-15
+
+    # Coupled Kuramoto system: th1' = sin(th2 - th1), th2' = sin(th1 - th2)
+    th1 = Taylor.pending(0.1)
+    th2 = Taylor.pending(0.5)
+    th1.bind_ode(tz.sin(th2 - th1))
+    th2.bind_ode(tz.sin(th1 - th2))
+    # Sum th1 + th2 is conserved (derivative 0)
+    assert abs((th1.coeff(1) + th2.coeff(1))) < 1e-15
+    assert abs((th1.coeff(2) + th2.coeff(2))) < 1e-15
+    assert abs((th1.coeff(3) + th2.coeff(3))) < 1e-15
+    assert abs(th1.coeff(1) - math.sin(0.4)) < 1e-15
+    assert abs(th1.coeff(2) - (-math.cos(0.4) * math.sin(0.4))) < 1e-15
+
+    # Direct pending diff still raises if read before bind_ode
+    Z = Taylor.pending(0.1)
+    dZ = Z.diff()
+    with pytest.raises(RuntimeError):
+        dZ.coeff(0)
+
+
+def test_issue4_rdiv_ldiv_inv_b0_non_taylor_and_rectangular_matrices():
+    # 1. rdiv(non_Taylor, inv_b0=...) invokes inv_b0
+    called = 0
+
+    def custom_inv(x):
+        nonlocal called
+        called += 1
+        return x / 2.0
+
+    A = Taylor([4.0, 6.0])
+    out = A.rdiv(2.0, inv_b0=custom_inv)
+    assert out.coeff(0) == 2.0
+    assert out.coeff(1) == 3.0
+    assert called == 2
+
+    # 2. ldiv(non_Taylor) works symmetrically with rdiv
+    D = Taylor([Fraction(2), Fraction(1)])
+    inv_d = D.ldiv(Fraction(4))
+    # 4 / (2 + h) = 2 - h + (1/2) h^2 - (1/4) h^3
+    assert [inv_d.coeff(k) for k in range(4)] == [
+        Fraction(2),
+        Fraction(-1),
+        Fraction(1, 2),
+        Fraction(-1, 4),
+    ]
+
+    # 3. Rectangular matrix ldiv (m x m) \ (m x n) uses output-shaped zero_elem
+    sp = pytest.importorskip("sympy")
+    D0 = sp.Matrix([[2, 0], [0, 3]])
+    D1 = sp.Matrix([[0, 1], [1, 0]])
+    D_mat = Taylor([D0, D1])
+    B_rect = Taylor([sp.Matrix([[1], [2]]), sp.Matrix([[3], [4]])])  # 2x1
+    D0_inv = D0.inv()
+    X = D_mat.ldiv(B_rect, inv_b0=lambda rhs: D0_inv * rhs)
+    # Check D_mat * X == B_rect up to order 3
+    prod = D_mat * X
+    for k in range(4):
+        assert prod.coeff(k) == B_rect.coeff(k)
+
+    # Constant rectangular matrix rhs in ldiv
+    X_const = D_mat.ldiv(sp.Matrix([[1], [0]]), inv_b0=lambda rhs: D0_inv * rhs)
+    prod_const = D_mat * X_const
+    assert prod_const.coeff(0) == sp.Matrix([[1], [0]])
+    assert prod_const.coeff(1) == sp.zeros(2, 1)
+    assert prod_const.coeff(2) == sp.zeros(2, 1)
+
+

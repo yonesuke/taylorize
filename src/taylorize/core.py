@@ -95,7 +95,7 @@ class Taylor(Generic[T]):
             self.c = list(coeffs) if isinstance(coeffs, (list, tuple)) else [coeffs]  # type: ignore[arg-type]
             self._rule = _rule
             self._derivation = derivation
-        if not self.c:
+        if not self.c and self._rule is None:
             raise ValueError("Taylor needs at least one coefficient.")
 
     # -- Base: Lazy Engine & Pending Knot-Tying -------------------------------
@@ -122,7 +122,7 @@ class Taylor(Generic[T]):
     @property
     def primal(self) -> T:
         """The constant term ``c[0]``."""
-        return self.c[0]
+        return self.coeff(0)
 
     @property
     def order(self) -> int:
@@ -132,7 +132,7 @@ class Taylor(Generic[T]):
     @property
     def zero_elem(self) -> T:
         """Additive zero in the coefficient ring ``T``."""
-        return self.c[0] * 0  # type: ignore[operator]
+        return self.coeff(0) * 0  # type: ignore[operator]
 
     def ensure(self, n: int) -> "Taylor[T]":
         """Materialize coefficients up to degree ``n`` (lazily if possible)."""
@@ -167,6 +167,8 @@ class Taylor(Generic[T]):
             self.ensure(order)
             coeffs = self.c[: order + 1]
         else:
+            if not self.c:
+                self.ensure(0)
             coeffs = self.c
         acc = coeffs[-1]
         for c in reversed(coeffs[:-1]):
@@ -185,14 +187,26 @@ class Taylor(Generic[T]):
     # =========================================================================
     def __add__(self, other: Union["Taylor[T]", T, int]) -> "Taylor[T]":
         if not isinstance(other, Taylor):
+            if self.c:
+                return Taylor(
+                    [self.c[0] + other],  # type: ignore[operator]
+                    _rule=lambda k: self.coeff(k),
+                    derivation=self._derivation,
+                )
             return Taylor(
-                [self.c[0] + other],  # type: ignore[operator]
-                _rule=lambda k: self.coeff(k),
+                [],
+                _rule=lambda k: (self.coeff(0) + other) if k == 0 else self.coeff(k),  # type: ignore[operator]
                 derivation=self._derivation,
             )
         delta = _merge_derivation(self._derivation, other._derivation)
+        if self.c and other.c:
+            return Taylor(
+                [self.c[0] + other.c[0]],  # type: ignore[operator]
+                _rule=lambda k: self.coeff(k) + other.coeff(k),  # type: ignore[operator]
+                derivation=delta,
+            )
         return Taylor(
-            [self.coeff(0) + other.coeff(0)],  # type: ignore[operator]
+            [],
             _rule=lambda k: self.coeff(k) + other.coeff(k),  # type: ignore[operator]
             derivation=delta,
         )
@@ -200,15 +214,27 @@ class Taylor(Generic[T]):
     def __radd__(self, other: Union[T, int]) -> "Taylor[T]":
         if isinstance(other, int) and other == 0:
             return self
+        if self.c:
+            return Taylor(
+                [other + self.c[0]],  # type: ignore[operator]
+                _rule=lambda k: self.coeff(k),
+                derivation=self._derivation,
+            )
         return Taylor(
-            [other + self.c[0]],  # type: ignore[operator]
-            _rule=lambda k: self.coeff(k),
+            [],
+            _rule=lambda k: (other + self.coeff(0)) if k == 0 else self.coeff(k),  # type: ignore[operator]
             derivation=self._derivation,
         )
 
     def __neg__(self) -> "Taylor[T]":
+        if self.c:
+            return Taylor(
+                [-self.c[0]],  # type: ignore[operator]
+                _rule=lambda k: -self.coeff(k),  # type: ignore[operator]
+                derivation=self._derivation,
+            )
         return Taylor(
-            [-self.c[0]],  # type: ignore[operator]
+            [],
             _rule=lambda k: -self.coeff(k),  # type: ignore[operator]
             derivation=self._derivation,
         )
@@ -222,32 +248,54 @@ class Taylor(Generic[T]):
     def __mul__(self, other: Union["Taylor[T]", T, int]) -> "Taylor[T]":
         if not isinstance(other, Taylor):
             if self._derivation is None:
+                if self.c:
+                    return Taylor(
+                        [self.c[0] * other],  # type: ignore[operator]
+                        _rule=lambda k: self.coeff(k) * other,  # type: ignore[operator]
+                    )
                 return Taylor(
-                    [self.c[0] * other],  # type: ignore[operator]
+                    [],
                     _rule=lambda k: self.coeff(k) * other,  # type: ignore[operator]
                 )
             return self * Taylor([other], derivation=self._derivation)  # type: ignore[list-item]
 
         delta = _merge_derivation(self._derivation, other._derivation)
-        c0 = self.coeff(0) * other.coeff(0)  # type: ignore[operator]
+        eager = bool(self.c and other.c)
         if delta is None:
-            zero = c0 * 0  # type: ignore[operator]
-            try:
-                bool(c0 == 0)
-                can_check_zero = True
-            except (TypeError, ValueError):
-                can_check_zero = False
-
             ac = self.c
             bc = other.c
+            if eager:
+                c0 = ac[0] * bc[0]  # type: ignore[operator]
+                zero: Optional[T] = c0 * 0  # type: ignore[operator]
+                try:
+                    bool(c0 == 0)
+                    can_check_zero = True
+                except (TypeError, ValueError):
+                    can_check_zero = False
+                init_c: list[T] = [c0]
+            else:
+                zero = None
+                can_check_zero = False
+                init_c = []
 
             def mul_rule(k: int) -> T:
+                nonlocal zero, can_check_zero
+                if k == 0:
+                    c0_val = self.coeff(0) * other.coeff(0)  # type: ignore[operator]
+                    zero = c0_val * 0  # type: ignore[operator]
+                    try:
+                        bool(c0_val == 0)
+                        can_check_zero = True
+                    except (TypeError, ValueError):
+                        can_check_zero = False
+                    return c0_val
+
                 la = len(ac)
                 lb = len(bc)
                 j_min = 0 if other._rule is not None else max(0, k - lb + 1)
                 j_max = k if self._rule is not None else min(k, la - 1)
                 if j_min > j_max:
-                    return zero
+                    return zero  # type: ignore[return-value]
 
                 acc: Optional[T] = None
                 if j_max < la and k - j_min < lb:
@@ -266,7 +314,7 @@ class Taylor(Generic[T]):
                         for j in range(j_min, j_max + 1):
                             p = ac[j] * bc[k - j]  # type: ignore[operator]
                             acc = p if acc is None else acc + p  # type: ignore[operator]
-                    return zero if acc is None else acc
+                    return zero if acc is None else acc  # type: ignore[return-value]
 
                 # Lazy path: preserve zero short-circuiting before forcing unmaterialized terms.
                 for j in range(j_min, j_max + 1):
@@ -291,20 +339,33 @@ class Taylor(Generic[T]):
                             continue
                     p = aj * bj  # type: ignore[operator]
                     acc = p if acc is None else acc + p  # type: ignore[operator]
-                return zero if acc is None else acc
+                return zero if acc is None else acc  # type: ignore[return-value]
 
             return Taylor(
-                [c0],
+                init_c,
                 _rule=mul_rule,
             )
 
+        skew_zero: Optional[T] = None
+        if eager:
+            skew_c0 = self.c[0] * other.c[0]  # type: ignore[operator]
+            skew_zero = skew_c0 * 0  # type: ignore[operator]
+            skew_init: list[T] = [skew_c0]
+        else:
+            skew_init = []
+
         def skew_rule(k: int) -> T:
+            nonlocal skew_zero
+            if k == 0:
+                c0_val = self.coeff(0) * other.coeff(0)  # type: ignore[operator]
+                skew_zero = c0_val * 0  # type: ignore[operator]
+                return c0_val
             terms: list[T] = []
             j_max = k if self._rule is not None else min(k, len(self.c) - 1)
             for j in range(j_max + 1):
                 if j < len(self.c) and _is_zero(self.c[j]):
                     continue
-                if j == k and _is_zero(other.c[0]):
+                if j == k and other.c and _is_zero(other.c[0]):
                     continue
                 aj = self.coeff(j)
                 if _is_zero(aj):
@@ -324,17 +385,23 @@ class Taylor(Generic[T]):
                         if _is_zero(bm):
                             continue
                         terms.append(aj * bm * binom)  # type: ignore[operator]
-            return _sum(terms, zero=c0 * 0)  # type: ignore[operator]
+            return _sum(terms, zero=skew_zero)  # type: ignore[arg-type]
 
         return Taylor(
-            [c0],
+            skew_init,
             _rule=skew_rule,
             derivation=delta,
         )
 
     def __rmul__(self, other: Union[T, int]) -> "Taylor[T]":
+        if self.c:
+            return Taylor(
+                [other * self.c[0]],  # type: ignore[operator]
+                _rule=lambda k: other * self.coeff(k),  # type: ignore[operator]
+                derivation=self._derivation,
+            )
         return Taylor(
-            [other * self.c[0]],  # type: ignore[operator]
+            [],
             _rule=lambda k: other * self.coeff(k),  # type: ignore[operator]
             derivation=self._derivation,
         )
@@ -348,48 +415,105 @@ class Taylor(Generic[T]):
         if not isinstance(other, Taylor):
             if inv_b0 is None and _is_zero(other):
                 raise ZeroDivisionError("division of Taylor by zero")
+            inv: Callable[[T], T] = (lambda x: x / other) if inv_b0 is None else inv_b0  # type: ignore[operator]
+            if self.c:
+                return Taylor(
+                    [inv(self.c[0])],
+                    _rule=lambda k: inv(self.coeff(k)),
+                    derivation=self._derivation,
+                )
             return Taylor(
-                [self.c[0] / other],  # type: ignore[operator]
-                _rule=lambda k: self.coeff(k) / other,  # type: ignore[operator]
+                [],
+                _rule=lambda k: inv(self.coeff(k)),
                 derivation=self._derivation,
             )
         delta = _merge_derivation(self._derivation, other._derivation)
-        b0 = other.coeff(0)
-        if inv_b0 is None and _is_zero(b0):
-            raise ZeroDivisionError("division by Taylor with zero constant term")
-        inv: Callable[[T], T] = (lambda x: x / b0) if inv_b0 is None else inv_b0  # type: ignore[operator]
-        out: Taylor[T] = Taylor([inv(self.coeff(0))], derivation=delta)
-        return out.bind_recurrence(
-            lambda k: inv(
+        resolved_inv: Optional[Callable[[T], T]] = inv_b0
+        if other.c:
+            b0 = other.c[0]
+            if resolved_inv is None:
+                if _is_zero(b0):
+                    raise ZeroDivisionError("division by Taylor with zero constant term")
+                resolved_inv = lambda x, _b0=b0: x / _b0  # type: ignore[operator,misc]
+            if self.c:
+                out: Taylor[T] = Taylor([resolved_inv(self.c[0])], derivation=delta)
+                return out.bind_recurrence(
+                    lambda k: resolved_inv(  # type: ignore[misc]
+                        self.coeff(k)
+                        - _sum(
+                            (out.coeff(k - j) * other.coeff(j) for j in range(1, k + 1)),  # type: ignore[misc]
+                            zero=self.zero_elem,
+                        )
+                    )
+                )
+
+        def rdiv_rule(k: int) -> T:
+            nonlocal resolved_inv
+            if resolved_inv is None:
+                b0_val = other.coeff(0)
+                if _is_zero(b0_val):
+                    raise ZeroDivisionError("division by Taylor with zero constant term")
+                resolved_inv = lambda x, _b0=b0_val: x / _b0  # type: ignore[operator,misc]
+            if k == 0:
+                return resolved_inv(self.coeff(0))
+            return resolved_inv(
                 self.coeff(k)
                 - _sum(
                     (out.coeff(k - j) * other.coeff(j) for j in range(1, k + 1)),  # type: ignore[misc]
                     zero=self.zero_elem,
                 )
             )
-        )
+
+        out = Taylor([], _rule=rdiv_rule, derivation=delta)
+        return out
 
     def ldiv(
         self,
-        other: "Taylor[T]",
+        other: Union["Taylor[T]", T, int],
         inv_b0: Optional[Callable[[T], T]] = None,
     ) -> "Taylor[T]":
         """Left division ``B^{-1} * A`` (solves ``B * C = A``, where ``self`` is ``B``)."""
+        if not isinstance(other, Taylor):
+            other = Taylor([other], derivation=self._derivation)  # type: ignore[list-item]
         delta = _merge_derivation(self._derivation, other._derivation)
-        b0 = self.coeff(0)
-        if inv_b0 is None and _is_zero(b0):
-            raise ZeroDivisionError("division by Taylor with zero constant term")
-        inv: Callable[[T], T] = (lambda x: x / b0) if inv_b0 is None else inv_b0  # type: ignore[operator]
-        out: Taylor[T] = Taylor([inv(other.coeff(0))], derivation=delta)
-        return out.bind_recurrence(
-            lambda k: inv(
+        resolved_inv: Optional[Callable[[T], T]] = inv_b0
+        if self.c:
+            b0 = self.c[0]
+            if resolved_inv is None:
+                if _is_zero(b0):
+                    raise ZeroDivisionError("division by Taylor with zero constant term")
+                resolved_inv = lambda x, _b0=b0: x / _b0  # type: ignore[operator,misc]
+            if other.c:
+                out: Taylor[T] = Taylor([resolved_inv(other.c[0])], derivation=delta)
+                return out.bind_recurrence(
+                    lambda k: resolved_inv(  # type: ignore[misc]
+                        other.coeff(k)
+                        - _sum(
+                            (self.coeff(j) * out.coeff(k - j) for j in range(1, k + 1)),  # type: ignore[misc]
+                            zero=other.zero_elem,
+                        )
+                    )
+                )
+
+        def ldiv_rule(k: int) -> T:
+            nonlocal resolved_inv
+            if resolved_inv is None:
+                b0_val = self.coeff(0)
+                if _is_zero(b0_val):
+                    raise ZeroDivisionError("division by Taylor with zero constant term")
+                resolved_inv = lambda x, _b0=b0_val: x / _b0  # type: ignore[operator,misc]
+            if k == 0:
+                return resolved_inv(other.coeff(0))
+            return resolved_inv(
                 other.coeff(k)
                 - _sum(
                     (self.coeff(j) * out.coeff(k - j) for j in range(1, k + 1)),  # type: ignore[misc]
-                    zero=self.zero_elem,
+                    zero=other.zero_elem,
                 )
             )
-        )
+
+        out = Taylor([], _rule=ldiv_rule, derivation=delta)
+        return out
 
     __truediv__ = rdiv
 
@@ -398,8 +522,14 @@ class Taylor(Generic[T]):
 
     def shift(self, m: int) -> "Taylor[T]":
         """Multiply by ``h^m`` (``m > 0``) or divide by ``h^{-m}`` (``m < 0``, L'Hopital shift)."""
+        if m == 0:
+            return Taylor(self)
+        if m > 0:
+            init = [self.zero_elem] if self.c else []
+        else:
+            init = [self.c[-m]] if len(self.c) > -m else []
         return Taylor(
-            [self.coeff(-m)],
+            init,
             _rule=lambda k: self.coeff(k - m),
             derivation=self._derivation,
         )
@@ -407,9 +537,15 @@ class Taylor(Generic[T]):
     def __pow__(self, p):
         if isinstance(p, int):
             if p == 0:
-                return Taylor([self.c[0] ** 0], derivation=self._derivation)  # type: ignore[operator]
+                if self.c:
+                    return Taylor([self.c[0] ** 0], derivation=self._derivation)  # type: ignore[operator]
+                return Taylor(
+                    [],
+                    _rule=lambda k: (self.coeff(0) ** 0) if k == 0 else self.zero_elem,  # type: ignore[operator]
+                    derivation=self._derivation,
+                )
             if p < 0:
-                return Taylor([self.c[0] ** 0], derivation=self._derivation).rdiv(self ** (-p))  # type: ignore[operator]
+                return (self ** 0).rdiv(self ** (-p))
             res: Optional[Taylor[T]] = None
             base: Taylor[T] = self
             e = p
@@ -471,17 +607,24 @@ class Taylor(Generic[T]):
     # =========================================================================
     def diff(self) -> "Taylor[T]":
         """Formal derivative ``x'(h)`` as a new lazy Taylor."""
+        init = [self.c[1]] if len(self.c) > 1 else []
         return Taylor(
-            [self.coeff(1)],
+            init,
             _rule=lambda k: (k + 1) * self.coeff(k + 1),  # type: ignore[operator]
             derivation=self._derivation,
         )
 
     def euler_diff(self) -> "Taylor[T]":
         """Euler derivative ``theta(x) = h * x'(h)`` as a new lazy Taylor."""
+        if self.c:
+            return Taylor(
+                [self.zero_elem],
+                _rule=lambda k: k * self.coeff(k),  # type: ignore[operator]
+                derivation=self._derivation,
+            )
         return Taylor(
-            [self.zero_elem],
-            _rule=lambda k: k * self.coeff(k),  # type: ignore[operator]
+            [],
+            _rule=lambda k: self.zero_elem if k == 0 else k * self.coeff(k),  # type: ignore[operator]
             derivation=self._derivation,
         )
 
