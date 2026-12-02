@@ -56,7 +56,7 @@ from .functions import (
 )
 from .transforms import derivative, taylor_series
 
-__version__ = "0.0.3"
+__version__ = "0.0.4"
 
 __all__ = [
     "Taylor", "Derivation", "variable", "constant",
